@@ -43,6 +43,8 @@
 #include "mc/deps/minecraft_camera/components/DefaultInputCameraComponent.h"
 #include "mc/deps/minecraft_camera/components/PlayerStateAffectsRenderingComponent.h"
 #include "mc/deps/minecraft_camera/components/RenderCameraComponent.h"
+#include "mc/deps/minecraft_camera/ICameraAPI.h"
+#include "mc/deps/vanilla_camera/CameraAPI.h"
 #include "mc/deps/vanilla_components/DebugCameraIsActiveComponent.h"
 #include "mc/deps/vanilla_components/MoveRequestComponent.h"
 #include "mc/deps/vanilla_components/StateVectorComponent.h"
@@ -63,7 +65,12 @@
 #include "mc/world/gamemode/GameMode.h"
 #include "mc/world/gamemode/InteractionResult.h"
 
+#include <Windows.h> // GetAsyncKeyState（自由相机移动直接轮询物理按键，与参考实现一致）
+
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 
 // ============================================================
 //  全局状态
@@ -79,6 +86,55 @@ Vec3      g_anchorPos{};      // 玩家锚点位置
 Vec2      g_anchorRot{};      // 玩家锚点旋转 (yaw, pitch)
 bool      g_anchorValid{};
 bool      g_anchorRotValid{};
+
+// ============================================================
+//  自由相机移动（对齐参考实现 SoulFreecam 26.40 的反编译逻辑）
+// ------------------------------------------------------------
+//  · 水平：WASD 相对相机 **yaw**（忽略 pitch）移动，对角归一化，10 m/s
+//    —— 不再"看哪飞哪"，抬头按 W 不会往天上冲
+//  · 垂直：空格上升 / Shift 下降，同速 10 m/s（参考实现用 GetAsyncKeyState 轮询）
+//  · 加速：350 ms 内双击 W → 20 m/s（参考实现 kDoubleTapWindow 逻辑，对应原版双击 W 冲刺）
+//  · dt 上限 0.05 s（卡顿/掉帧时不会瞬移）
+//  · 每帧写**绝对坐标**：origin(setupCamera) 前写 ECS 相机组件、origin 后再写渲染相机，
+//    因此原版调试相机自身的移动不会与我们叠加（并额外把它的移动向量清零）
+//  参考：26.10 源码 Freecam.cpp（水平投影 + 手动垂直 10 m/s）
+//        + 26.40 DLL 反编译（自实现 WASD/空格移动、双击冲刺、FOV 1.22 倍）
+// ============================================================
+constexpr float kMoveSpeed          = 10.0f; // m/s（水平与垂直同速）
+constexpr float kBoostMultiplier    = 2.0f;  // 双击 W 冲刺倍率
+constexpr float kMaxMoveDeltaSecond = 0.05f; // 单帧最大 dt
+constexpr float kDoubleTapWindowSec = 0.35f; // 双击判定窗口
+
+Vec3   g_camPos{};      // 我们自己的权威相机坐标
+bool   g_camPosValid{};
+double g_lastMoveSec{-1.0};
+double g_lastWPressedSec{-1.0e9};
+bool   g_prevWKey{};
+bool   g_moveBoost{};
+
+bool keyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+double nowSeconds() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+float takeMoveDeltaSeconds() {
+    double const now = nowSeconds();
+    double       dt  = (g_lastMoveSec >= 0.0) ? (now - g_lastMoveSec) : 0.0;
+    g_lastMoveSec    = now;
+    return static_cast<float>(std::min(std::max(dt, 0.0), static_cast<double>(kMaxMoveDeltaSecond)));
+}
+
+// 双击 W 判定（参考实现：两次按下间隔 < 350ms 视为冲刺，单次按下取消冲刺）
+void updateMoveBoost() {
+    bool const w = keyDown('W');
+    if (w && !g_prevWKey) {
+        double const now = nowSeconds();
+        g_moveBoost      = (now - g_lastWPressedSec) < static_cast<double>(kDoubleTapWindowSec);
+        g_lastWPressedSec = now;
+    }
+    g_prevWKey = w;
+}
 
 // ---- 异步开关（KeyInputEvent 设标记，SetupCameraHook 在渲染帧执行） ----
 std::atomic_bool g_toggleRequested{false};
@@ -115,6 +171,18 @@ void clearMobTravel(MobTravelComponent& t) {
     t.mMovementSpeed         = 0.0f;
 }
 
+// 参考实现 SoulFreecam 的 clearMoveRequest：冻结期间把"移动请求"里由移动系统算出的
+// 速度/渗透/上一帧位移一并清零。不清的话，退出灵魂出窍后的头几帧会带着冻结前留下的
+// 旧速度/旧位移继续跑（表现为刚落地那一下走路发飘、发涩）。
+void clearMoveRequest(MoveRequestComponent& r) {
+    r.mPreCollisionSpeed        = zeroVec3();
+    r.mSpeed                    = zeroVec3();
+    r.mMaxDepenetration         = zeroVec3();
+    r.mPreviousHorizontalDelta  = {0.0f, 0.0f};
+    r.mIsPenetrating            = false;
+    r.mSneaking                 = false;
+}
+
 void copyCameraFields(MinecraftCamera::CameraComponent& dst, MinecraftCamera::CameraComponent const& src) {
     dst.mOrientation                      = src.mOrientation.get();
     dst.mPosition                         = src.mPosition.get();
@@ -138,51 +206,106 @@ MinecraftCamera::CameraComponent* cameraComp(EntityContext& entity) {
     return comp ? &*comp : nullptr;
 }
 
-void copyGameCameraToDebug(EntityContext& game, EntityContext& debug) {
+// 把游戏相机的当前状态镜像到调试相机实体上。
+// debugInputMode：进入灵魂出窍时置 DebugCamera；**退出时必须置回 Game**
+//   （DebugCameraComponent::InputMode { Game=0, DebugCamera=1 }）——
+//   否则退出后输入仍按"调试相机模式"解释，走起路来会发飘/发涩。
+void copyGameCameraToDebug(EntityContext& game, EntityContext& debug, bool debugInputMode) {
     auto* gc = cameraComp(game);
     auto* dc = cameraComp(debug);
     if (!gc || !dc) return;
     copyCameraFields(*dc, *gc);
     if (auto ds = debug.tryGetComponent<MinecraftCamera::DebugCameraComponent>()) {
         copyCameraFields(ds->mFrozenCamera.get(), *gc);
-        ds->mInputMode = MinecraftCamera::DebugCameraComponent::InputMode::DebugCamera;
+        ds->mInputMode = debugInputMode ? MinecraftCamera::DebugCameraComponent::InputMode::DebugCamera
+                                        : MinecraftCamera::DebugCameraComponent::InputMode::Game;
+        if (!debugInputMode) {
+            ds->mDebugDrawGameCamera = false;
+        }
     }
 }
 
-// ---- 诊断：相机实体组件存在性（26.40 验证用，确认工作正常后可删） ----
-// 注意：all_of 只查池、不创建池，作为诊断无副作用。
-void logCameraEntityDiag(EntityContext& gameEntity, EntityContext& debugEntity) {
-    auto& reg     = debugEntity.getRegistry();
-    auto  gameId  = gameEntity.mEntity;
-    auto  debugId = debugEntity.mEntity;
-#define FC_HAS(C, E) (reg.all_of<C>(E) ? 1 : 0)
-    SROO_DEBUG(
-        "[fc] game#{}:  Cam={} Active={} CurIn={} DefIn={} Render={} Model={} 1stPerson={} PlayerState={} DebugCam={}",
-        static_cast<uint>(gameId),
-        FC_HAS(MinecraftCamera::CameraComponent, gameId),
-        FC_HAS(MinecraftCamera::ActiveCameraComponent, gameId),
-        FC_HAS(MinecraftCamera::CurrentInputCameraComponent, gameId),
-        FC_HAS(MinecraftCamera::DefaultInputCameraComponent, gameId),
-        FC_HAS(MinecraftCamera::RenderCameraComponent, gameId),
-        FC_HAS(MinecraftCamera::CameraRenderPlayerModelComponent, gameId),
-        FC_HAS(MinecraftCamera::CameraRenderFirstPersonObjectsComponent, gameId),
-        FC_HAS(MinecraftCamera::PlayerStateAffectsRenderingComponent, gameId),
-        FC_HAS(MinecraftCamera::DebugCameraComponent, gameId)
-    );
-    SROO_DEBUG(
-        "[fc] debug#{}: Cam={} Active={} CurIn={} DefIn={} Render={} Model={} 1stPerson={} PlayerState={} DebugCam={}",
-        static_cast<uint>(debugId),
-        FC_HAS(MinecraftCamera::CameraComponent, debugId),
-        FC_HAS(MinecraftCamera::ActiveCameraComponent, debugId),
-        FC_HAS(MinecraftCamera::CurrentInputCameraComponent, debugId),
-        FC_HAS(MinecraftCamera::DefaultInputCameraComponent, debugId),
-        FC_HAS(MinecraftCamera::RenderCameraComponent, debugId),
-        FC_HAS(MinecraftCamera::CameraRenderPlayerModelComponent, debugId),
-        FC_HAS(MinecraftCamera::CameraRenderFirstPersonObjectsComponent, debugId),
-        FC_HAS(MinecraftCamera::PlayerStateAffectsRenderingComponent, debugId),
-        FC_HAS(MinecraftCamera::DebugCameraComponent, debugId)
-    );
-#undef FC_HAS
+// ---- 自由相机移动：取水平基向量（只用 yaw） ----
+// 约定与 MC 一致：面朝 +Z（南）时右手边为 -X（西）⇒ right = (-fwd.z, 0, fwd.x)
+bool cameraHorizontalBasis(mce::Camera const& camera, Vec3& fwd, Vec3& right) {
+    auto const  f   = camera.mForward.get();
+    float const len = std::sqrt(f.x * f.x + f.z * f.z);
+    if (!(len > 1.0e-4f)) return false; // 首帧/朝向未就绪
+    fwd   = {f.x / len, 0.0f, f.z / len};
+    right = {-fwd.z, 0.0f, fwd.x};
+    return true;
+}
+
+// 推进一帧自由相机坐标（返回 false = 本帧不动，例如朝向还没就绪）
+bool stepFreeCamera(mce::Camera const& camera) {
+    if (!g_camPosValid) return false;
+
+    Vec3 fwd{}, right{};
+    if (!cameraHorizontalBasis(camera, fwd, right)) return false;
+
+    float const dt    = takeMoveDeltaSeconds();
+    updateMoveBoost();
+    float const speed = kMoveSpeed * (g_moveBoost ? kBoostMultiplier : 1.0f);
+
+    float       fwdInput  = (keyDown('W') ? 1.0f : 0.0f) - (keyDown('S') ? 1.0f : 0.0f);
+    float       sideInput = (keyDown('D') ? 1.0f : 0.0f) - (keyDown('A') ? 1.0f : 0.0f);
+    float const mag       = std::sqrt(fwdInput * fwdInput + sideInput * sideInput);
+    if (mag > 1.0e-4f) { // 对角归一化：斜着走不会更快
+        fwdInput /= mag;
+        sideInput /= mag;
+    }
+
+    bool const  space = keyDown(VK_SPACE);
+    bool const  shift = keyDown(VK_SHIFT);
+    float const vert  = (space != shift) ? (space ? 1.0f : -1.0f) : 0.0f;
+
+    g_camPos.x += (fwd.x * fwdInput + right.x * sideInput) * speed * dt;
+    g_camPos.y += vert * speed * dt;
+    g_camPos.z += (fwd.z * fwdInput + right.z * sideInput) * speed * dt;
+    return true;
+}
+
+void writeCameraPosToComponent(MinecraftCamera::CameraComponent& cam, Vec3 const& pos) {
+    auto p = cam.mPosition.get();
+    p.x    = pos.x;
+    p.y    = pos.y;
+    p.z    = pos.z;
+    cam.mPosition = p;
+}
+
+// origin(setupCamera) 之前写：游戏据此构建本帧渲染相机
+void writeCameraPosToDebugEntity(EntityContext& debugEntity, Vec3 const& pos) {
+    if (auto* cam = cameraComp(debugEntity)) {
+        writeCameraPosToComponent(*cam, pos);
+    }
+    if (auto ds = debugEntity.tryGetComponent<MinecraftCamera::DebugCameraComponent>()) {
+        writeCameraPosToComponent(ds->mFrozenCamera.get(), pos);
+    }
+}
+
+// origin(setupCamera) 之后再写一次渲染相机，保证本帧就用我们的坐标（参考实现同做法）
+void writeCameraPosToRenderCamera(mce::Camera& camera, Vec3 const& pos) {
+    auto p = camera.mPosition.get();
+    p.x    = pos.x;
+    p.y    = pos.y;
+    p.z    = pos.z;
+    camera.mPosition = p;
+    camera.updateViewMatrixDependencies();
+}
+
+// 初始化/清理移动状态（进入世界、开/关灵魂出窍时调用）
+void resetFreeCamMovement(Vec3 const* startPos) {
+    if (startPos) {
+        g_camPos      = *startPos;
+        g_camPosValid = true;
+    } else {
+        g_camPos      = zeroVec3();
+        g_camPosValid = false;
+    }
+    g_lastMoveSec     = -1.0;
+    g_lastWPressedSec = -1.0e9;
+    g_prevWKey        = keyDown('W');
+    g_moveBoost       = false;
 }
 
 // 实际执行镜头切换（必须在渲染帧内调用，由 SetupCameraHook 触发）
@@ -259,7 +382,31 @@ bool setVanillaDebugCamera(IClientInstance& ci, bool enabled) {
 
     // ---- 2. 复制镜头 + 切换标记 ----
     if (enabled) {
-        copyGameCameraToDebug(*gameEntity, *debugEntity);
+        copyGameCameraToDebug(*gameEntity, *debugEntity, true);
+
+        // 自由相机移动：以调试相机当前坐标（= 玩家眼位）为起点
+        Vec3 startPos{};
+        bool haveStart = false;
+        if (auto* dc = cameraComp(*debugEntity)) {
+            auto const p = dc->mPosition.get();
+            startPos     = {p.x, p.y, p.z};
+            haveStart    = true;
+        }
+        resetFreeCamMovement(haveStart ? &startPos : nullptr);
+        if (haveStart) {
+            SROO_DEBUG(
+                "[fc] movement: speed={} m/s (double-tap W -> {} m/s), space/shift = up/down",
+                kMoveSpeed,
+                kMoveSpeed * kBoostMultiplier
+            );
+        }
+    } else {
+        // ---- 退出清理（关键）----
+        // 调试相机实体上被我们改过的东西全部还原成"游戏相机当前状态"：
+        //   · mInputMode 不还原 ⇒ 退出后输入仍按调试相机模式解释（走路发飘/发涩的元凶）
+        //   · mFrozenCamera / CameraComponent 残留自由相机坐标 ⇒ 游戏若引用它会从远处开始
+        copyGameCameraToDebug(*gameEntity, *debugEntity, false);
+        resetFreeCamMovement(nullptr);
     }
 
     moveMarker<MinecraftCamera::ActiveCameraComponent>(reg, old, active);
@@ -278,8 +425,7 @@ bool setVanillaDebugCamera(IClientInstance& ci, bool enabled) {
         reg.get_or_emplace<MinecraftCamera::DefaultInputCameraComponent>(gameId);
     }
 
-    // ---- 3. 诊断 ----
-    logCameraEntityDiag(*gameEntity, *debugEntity);
+    // ---- 3. 日志 ----
     SROO_DEBUG(
         "[fc] switch done enabled={} gameId={} debugId={} playerEntity={}",
         enabled,
@@ -299,6 +445,7 @@ void resetFreeCamState() {
     g_FreeCamEnabled   = false;
     g_toggleRetry      = 0;
     g_toggleRequested.store(false);
+    resetFreeCamMovement(nullptr);
 }
 
 // 每帧冻结玩家输出（位置 & 旋转），从 SetupCameraHook 的 origin 前后各调一次
@@ -338,6 +485,9 @@ void freezeLocalPlayerOutputs() {
     if (auto travel = ctx.tryGetComponent<MobTravelComponent>()) {
         clearMobTravel(*travel);
     }
+    if (auto request = ctx.tryGetComponent<MoveRequestComponent>()) {
+        clearMoveRequest(*request); // 与参考实现对齐：否则退出后的头几帧会带旧速度/旧位移
+    }
     if (auto state = ctx.tryGetComponent<StateVectorComponent>()) {
         freezeStateVector(*state);
         if (auto rp = ctx.tryGetComponent<RenderPositionComponent>()) {
@@ -349,40 +499,6 @@ void freezeLocalPlayerOutputs() {
             rot->mRot.get() = g_anchorRot;
         }
     }
-}
-
-// 诊断：采样 game/debug 相机实体与玩家位置（确认原生调试相机是否真的接管渲染与飞行）
-void probeCameras() {
-    static int probeN = 0;
-    if ((++probeN) % 240 != 1) return; // 约每 2~4 秒一条
-    auto ci = ll::service::getClientInstance();
-    if (!ci) return;
-    auto cr = ci->getCameraRegistry();
-    if (!cr) return;
-
-    glm::vec3 g3{0.f, 0.f, 0.f};
-    glm::vec3 d3{0.f, 0.f, 0.f};
-    if (auto* gEnt = ownerEntity(cr->mGameCamera)) {
-        if (auto* c = cameraComp(*gEnt)) g3 = c->mPosition.get();
-    }
-    if (auto* dEnt = ownerEntity(cr->mDebugCamera)) {
-        if (auto* c = cameraComp(*dEnt)) d3 = c->mPosition.get();
-    }
-    Vec3 p3{0.f, 0.f, 0.f};
-    if (auto* pl = ci->getLocalPlayer()) p3 = pl->getPosition();
-
-    SROO_DEBUG(
-        "[fc] probe game=({:.1f},{:.1f},{:.1f}) debug=({:.1f},{:.1f},{:.1f}) player=({:.1f},{:.1f},{:.1f})",
-        g3.x,
-        g3.y,
-        g3.z,
-        d3.x,
-        d3.y,
-        d3.z,
-        p3.x,
-        p3.y,
-        p3.z
-    );
 }
 
 } // namespace
@@ -584,13 +700,50 @@ LL_TYPE_INSTANCE_HOOK(
         freezeLocalPlayerOutputs();
     }
 
+    // 自由相机移动：origin 前把新坐标写进 ECS 相机组件（游戏据此构建本帧渲染相机）
+    bool hasFreeCamPos = false;
+    if (g_FreeCamEnabled && stepFreeCamera(camera)) {
+        if (auto ci = ll::service::getClientInstance()) {
+            if (auto cr = ci->getCameraRegistry()) {
+                if (auto* debugEntity = ownerEntity(cr->mDebugCamera)) {
+                    writeCameraPosToDebugEntity(*debugEntity, g_camPos);
+                    hasFreeCamPos = true;
+                }
+            }
+        }
+    }
+
     origin(camera, tickDelta);
+
+    // origin 之后再写一次渲染相机：确保本帧渲染就用我们的坐标（与参考实现一致）
+    if (hasFreeCamPos) {
+        writeCameraPosToRenderCamera(camera, g_camPos);
+    }
 
     // 冻结 pass 2：origin 后（setupCamera 内部可能把调试相机旋转写回玩家 ActorRotationComponent）
     if (g_FreeCamEnabled) {
         freezeLocalPlayerOutputs();
-        probeCameras();
     }
+}
+
+// ============================================================
+//  Hook 2.5: 相机移动向量 — 灵魂出窍期间清零
+// ============================================================
+// 原版调试相机自身的移动来自 CameraAPI::getCameraMovementVector（26.10 参考实现
+// 就是 hook 它、把方向投影到水平面）。我们改成自己算 WASD/空格移动，
+// 所以这里把方向清零，避免"我们的坐标 + 原版位移"叠加成双倍速度。
+LL_TYPE_INSTANCE_HOOK(
+    CameraMovementVectorHook,
+    ll::memory::HookPriority::High,
+    CameraAPI,
+    &CameraAPI::$getCameraMovementVector,
+    ICameraAPI::CameraMovementData
+) {
+    auto result = origin();
+    if (g_FreeCamEnabled) {
+        result.mDirection.get() = {0.0f, 0.0f, 0.0f};
+    }
+    return result;
 }
 
 // ============================================================
@@ -780,6 +933,7 @@ struct FreeCamImpl {
         FlyingMoveHook,
         UpdateRenderPosHook,
         SetupCameraHook,
+        CameraMovementVectorHook,
         PacketSendToServerHook,
         PacketSendHook,
         GMStartDestroyHook,
@@ -799,7 +953,7 @@ void freecameraHook(bool enable) {
     if (enable) {
         if (!fcImpl) {
             fcImpl = std::make_unique<FreeCamImpl>();
-            SROO_DEBUG("FreeCam: 15 hooks installed (26.40, clang-cl)");
+            SROO_DEBUG("FreeCam: 16 hooks installed (26.40, clang-cl)");
         }
     } else {
         if (g_FreeCamEnabled) {

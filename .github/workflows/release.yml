@@ -71,25 +71,9 @@ jobs:
           path: |
             bin/
 
-  update-release-notes:
-    permissions:
-      contents: write
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-
-      - id: extract-release-notes
-        uses: ffurrer2/extract-release-notes@v3
-
-      - uses: softprops/action-gh-release@v3
-        with:
-          body: |
-            ${{ steps.extract-release-notes.outputs.release_notes }}
-
   upload-to-release:
     needs:
       - build
-      - update-release-notes
     permissions:
       contents: write
     strategy:
@@ -106,10 +90,11 @@ jobs:
           path: artifact
 
       # zip 内的资源名必须与 tooth.json 里声明的 URL 完全一致：
-      #   Stipuleroo-Windows-v<version>-26.40.zip（tag 形如 v0.0.4）
+      #   Stipuleroo-Windows-v<version>-26.40.zip（tag 形如 v0.0.5）
+      # 发布说明由发布者在 GitHub Release 页面自己填写（仓库不再维护 CHANGELOG）
       - name: Package release zip
         run: |
-          cp CHANGELOG.md LICENSE README.md artifact/
+          cp LICENSE README.md artifact/
           cd artifact
           zip -r "../Stipuleroo-Windows-${{ github.event.release.tag_name }}-26.40.zip" *
 

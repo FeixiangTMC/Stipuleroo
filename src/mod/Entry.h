@@ -23,7 +23,6 @@ private:
     ll::event::ListenerPtr mJoinLevelListener; // ClientJoinLevelEvent: 状态复位
     ll::event::ListenerPtr mClientCmdListener; // ClientCommandRegisterEvent: (重新)注册命令
     ll::event::ListenerPtr mTickListener;      // ClientLevelTickEvent: 心跳诊断 + 注册兜底
-    ll::event::ListenerPtr mServerCmdListener; // ServerCommandRegisterEvent: 诊断
     ll::event::ListenerPtr mDieListener;
     ll::event::ListenerPtr mExitLevelListener;
     ll::event::ListenerPtr mFreecamKeyListener;
