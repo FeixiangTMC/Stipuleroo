@@ -41,6 +41,9 @@
 #include "mc/world/inventory/transaction/InventorySource.h"
 #include "mc/world/inventory/transaction/InventorySourceType.h"
 #include "mc/world/inventory/transaction/InventoryTransaction.h"
+// 26.51 起这里按值构造 InventoryTransaction（fromType 需要传入交易内容），
+// 其成员含 std::vector<InventoryTransactionItemGroup> → 必须让该类型完整
+#include "mc/world/inventory/transaction/InventoryTransactionItemGroup.h"
 #include "mc/world/item/Item.h"
 #include "mc/world/item/ItemDescriptor.h"
 #include "mc/world/item/ItemStack.h"
@@ -108,7 +111,18 @@ void trySwapBack(Player& player, ItemStack const& chest);
 // ============================================================
 // 26.40 的输入标志是一个 bitset<66>（`PlayerAuthInputPacketPayload::mInputData`），
 // 其中 StartJumping(31) 是"按下跳跃"的边沿、Jumping(6) 是按住、JumpPressedRaw(60) 是原始按下。
-// 只有当"按下跳跃"发生在**空中**（未落地、未滑翔、未能力飞行、未骑乘）时，才认为玩家想滑翔。
+// 26.51 换成了 `Bedrock::EnumSet<InputData, 66>`（成员 `contains(flag)`，不再有 bitset 的 `test(idx)`）。
+// 只有"按下跳跃"发生在**空中**（未落地、未滑翔、未能力飞行、未骑乘）时，才认为玩家想滑翔。
+// 注：必须走函数模板 —— 非模板里的 `if constexpr` 丢弃分支同样会被完整编译。
+template <class Bits, class Flag>
+bool inputBit(Bits const& bits, Flag f) {
+    if constexpr (requires { bits.contains(f); }) {
+        return bits.contains(f); // 26.51: Bedrock::EnumSet
+    } else {
+        return bits.test(static_cast<size_t>(f)); // 26.40: std::bitset
+    }
+}
+
 LL_TYPE_INSTANCE_HOOK(
     AutoElytraInputHook,
     ll::memory::HookPriority::Normal,
@@ -121,7 +135,7 @@ LL_TYPE_INSTANCE_HOOK(
         auto&      auth = static_cast<PlayerAuthInputPacket&>(packet);
         auto const bits = auth.mInputData.get(); // 拷贝，别持有引用
         using Flag      = PlayerAuthInputPacketPayload::InputData;
-        auto const bit  = [&bits](Flag f) { return bits.test(static_cast<size_t>(f)); };
+        auto const bit  = [&bits](Flag f) { return inputBit(bits, f); };
 
         bool const startJumping = bit(Flag::StartJumping);
         bool const jumpHeld     = bit(Flag::Jumping) || bit(Flag::JumpPressedRaw);
@@ -262,14 +276,11 @@ void sendArmorSwap(Player& player, int invSlot, ItemStack const& invItem, ItemSt
     auto client = ll::service::getClientInstance();
     if (!client) return;
 
-    auto transaction = ComplexInventoryTransaction::fromType(ComplexInventoryTransaction::Type::NormalTransaction);
-    if (!transaction) {
-        SROO_WARN("AutoElytra: ComplexInventoryTransaction::fromType 返回空，交换未发送");
-        return;
-    }
+    // 26.51: ComplexInventoryTransaction::fromType(Type) 单参重载已被移除，
+    //        只剩 fromType(Type, InventoryTransaction const&) —— 先把交易内容建好再交给它。
+    //        （该两参重载 26.40 也存在，所以这段写法两个版本通用。）
+    InventoryTransaction invTx;
 
-    // TypedStorage 对非标量类型是 TypedStorageImpl：必须用 .get() 取真身
-    auto&               invTx = transaction->mTransaction.get();
     InventorySource const armorSource{
         InventorySourceType::ContainerInventory,
         ContainerID::Armor,
@@ -284,6 +295,13 @@ void sendArmorSwap(Player& player, int invSlot, ItemStack const& invItem, ItemSt
     // 两条动作互为交换：胸甲槽 chest → invItem，背包槽 invItem → chest
     invTx.addAction(InventoryAction{armorSource, static_cast<uint>(kChestSlot), chestItem, invItem});
     invTx.addAction(InventoryAction{backpackSource, static_cast<uint>(invSlot), invItem, chestItem});
+
+    auto transaction =
+        ComplexInventoryTransaction::fromType(ComplexInventoryTransaction::Type::NormalTransaction, invTx);
+    if (!transaction) {
+        SROO_WARN("AutoElytra: ComplexInventoryTransaction::fromType 返回空，交换未发送");
+        return;
+    }
 
     InventoryTransactionPacket packet{InventoryTransactionPacketPayload{std::move(transaction), true}};
 
@@ -635,7 +653,7 @@ void autoElytraHook(bool enable) {
     if (enable) {
         if (!g_autoElytraHooks) {
             g_autoElytraHooks = std::make_unique<AutoElytraImpl>();
-            SROO_DEBUG("AutoElytra: PlayerAuthInput 输入钩子已安装 (26.40)");
+            SROO_DEBUG("AutoElytra: PlayerAuthInput 输入钩子已安装 (26.51)");
         }
     } else {
         g_autoElytraHooks.reset();

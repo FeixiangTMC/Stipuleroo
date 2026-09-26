@@ -1,5 +1,6 @@
 #include "Entry.h"
 #include "Config.h"
+#include "Features.h"
 #include "Global.h"
 
 #include "ll/api/io/Logger.h"
@@ -13,7 +14,6 @@
 #include "ll/api/event/input/KeyInputEvent.h"
 #include "ll/api/event/player/PlayerDieEvent.h"
 #include "ll/api/event/world/ClientLevelTickEvent.h"
-#include "ll/api/input/KeyRegistry.h"
 #include "ll/api/mod/RegisterHelper.h"
 #include "ll/api/command/ParamTraits.h"
 #include "mc/client/game/ClientInstance.h"
@@ -187,114 +187,26 @@ struct DirectRegistrar {
 void registerClientCommands(CommandRegistry& registry) {
     DirectRegistrar registrar{registry, {}};
 
-    // 注册 /fc 命令
-    {
-        auto& fcKey = StipulerooConfig::get().freecamKey;
-        auto& fcCmd = registrar.getOrCreateCommand(
-            "fc",
-            fcKey.empty() ? "开启或关闭灵魂出窍模式。"
-                          : fmt::format("开启或关闭灵魂出窍模式（快捷键: {}）。", fcKey),
-            CommandPermissionLevel::Any
+    // ---- 开关型功能（/fc /at /fs /rv /ab /ae /ar）----
+    // 命令名、描述（含快捷键提示）、是否隐藏全部来自 Features.h 的功能表：
+    // 新增功能只在功能表里加一行，这里和快捷键分发都不用动。
+    for (int i = 0; i < kFeatureCount; ++i) {
+        auto const feature = static_cast<Feature>(i);
+        auto&      cmd     = registrar.getOrCreateCommand(
+            featureCommand(feature),
+            featureDescription(feature),
+            featureHidden(feature) ? CommandPermissionLevel::Internal : CommandPermissionLevel::Any
         );
 
-        fcCmd.overload().execute([](CommandOrigin const& origin, CommandOutput& output) {
-            auto* entity = origin.getEntity();
-            if (entity && entity->isPlayer()) {
-                auto* pl = static_cast<Player*>(entity);
-                if (!g_FreeCamEnabled) {
-                    Stipuleroo::EnableFreeCamera(pl);
-                    return output.success("灵魂出窍模式已启用。");
-                } else {
-                    Stipuleroo::DisableFreeCamera(pl);
-                    return output.success("灵魂出窍模式已禁用。");
-                }
-            }
-            return output.error("该命令只能由玩家使用");
+        cmd.overload().execute([feature](CommandOrigin const&, CommandOutput& output) {
+            bool const enabled = toggleFeature(feature);
+            return output.success(fmt::format("{}已{}。", featureName(feature), enabled ? "启用" : "禁用"));
         });
     }
 
-    // 注册 /at 命令
-    {
-        auto& atKey = StipulerooConfig::get().autoToolKey;
-        auto& atCmd = registrar.getOrCreateCommand(
-            "at",
-            atKey.empty() ? "开启或关闭自动切换工具。"
-                          : fmt::format("开启或关闭自动切换工具（快捷键: {}）。", atKey),
-            CommandPermissionLevel::Any
-        );
-
-        atCmd.overload().execute([](CommandOrigin const&, CommandOutput& output) {
-            g_AutoToolEnabled = !g_AutoToolEnabled;
-            if (g_AutoToolEnabled) {
-                return output.success("自动工具切换已启用。");
-            } else {
-                return output.success("自动工具切换已禁用。");
-            }
-        });
-    }
-
-    // 注册 /fs 命令 (隐藏)
-    {
-        auto& fsKey = StipulerooConfig::get().fakeSneakKey;
-        auto& fsCmd = registrar.getOrCreateCommand(
-            "fs",
-            fsKey.empty() ? "开启或关闭伪潜行。"
-                          : fmt::format("开启或关闭伪潜行（快捷键: {}）。", fsKey),
-            CommandPermissionLevel::Internal
-        );
-
-        fsCmd.overload().execute([](CommandOrigin const&, CommandOutput& output) {
-            g_FakeSneakEnabled = !g_FakeSneakEnabled;
-            if (g_FakeSneakEnabled) {
-                return output.success("伪潜行已启用。");
-            } else {
-                return output.success("伪潜行已禁用。");
-            }
-        });
-    }
-
-    // 注册 /rv 命令
-    {
-        auto& rvKey = StipulerooConfig::get().nightVisionKey;
-        auto& rvCmd = registrar.getOrCreateCommand(
-            "rv",
-            rvKey.empty() ? "开启或关闭夜视去雾。"
-                          : fmt::format("开启或关闭夜视去雾（快捷键: {}）。", rvKey),
-            CommandPermissionLevel::Any
-        );
-
-        rvCmd.overload().execute([](CommandOrigin const&, CommandOutput& output) {
-            g_NightVisionEnabled = !g_NightVisionEnabled;
-            if (g_NightVisionEnabled) {
-                return output.success("夜视去雾已启用。");
-            } else {
-                return output.success("夜视去雾已禁用。");
-            }
-        });
-    }
-
-    // 注册 /ab 命令
-    {
-        auto& abKey = StipulerooConfig::get().autoBridgeKey;
-        auto& abCmd = registrar.getOrCreateCommand(
-            "ab",
-            abKey.empty() ? "开启或关闭自动搭路。"
-                          : fmt::format("开启或关闭自动搭路（快捷键: {}）。", abKey),
-            CommandPermissionLevel::Any
-        );
-
-        abCmd.overload().execute([](CommandOrigin const&, CommandOutput& output) {
-            g_AutoBridgeEnabled = !g_AutoBridgeEnabled;
-            if (g_AutoBridgeEnabled) {
-                return output.success("自动搭路已启用。");
-            } else {
-                return output.success("自动搭路已禁用。");
-            }
-        });
-    }
-
-    // 注册 /am 命令（自动鼠标操作 → 弹出 4 选项表单；也支持 /am 1|2|3|0 直接切模式，
-    // 因为远程服务器上"表单/菜单通道"可能不可用，数字子命令是保底入口）
+    // ---- /am（自动鼠标操作）----
+    // 弹出 4 选项表单；也支持 /am 1|2|3|0 直接切模式，
+    // 因为远程服务器上"表单/菜单通道"可能不可用，数字子命令是保底入口
     {
         auto& amCmd = registrar.getOrCreateCommand(
             "am",
@@ -339,24 +251,6 @@ void registerClientCommands(CommandRegistry& registry) {
             return;                            // 不再额外提示"已切换"
         });
     }
-
-    // 注册 /ae 命令（鞘翅自动切换开关）
-    {
-        auto& aeCmd = registrar.getOrCreateCommand(
-            "ae",
-            "鞘翅自动切换：空中未滑翔时自动换上耐久最好的鞘翅，落地换回原胸甲。",
-            CommandPermissionLevel::Any
-        );
-
-        aeCmd.overload().execute([](CommandOrigin const&, CommandOutput& output) {
-            Stipuleroo::SetAutoElytraEnabled(!g_AutoElytraEnabled);
-            if (g_AutoElytraEnabled) {
-                return output.success("鞘翅自动切换已启用。");
-            } else {
-                return output.success("鞘翅自动切换已禁用。");
-            }
-        });
-    }
 }
 
 // 为“当前”客户端命令注册表注册全部命令。
@@ -394,21 +288,21 @@ void registerClientCommandsForCurrentRegistry(CommandRegistry* registryHint = nu
 //   ClientCommandRegisterEvent 负责（见 enable()），tick 兜底仍在。
 namespace {
 
-// 退出世界 / 进入世界：把所有功能恢复为关闭，避免残留状态影响下一个世界。
+// 退出世界 / 进入世界：所有功能回到"进世界默认状态"（开关型功能见 Features.h：
+// 有 xxxDefault 的按配置取值，/fc /ab 恒关；/am 恒关）。
 void resetAllStates() {
-    Stipuleroo::ForceDisableFreeCameraNow(); // 同步还原相机（不等渲染帧），内部自带状态清理
-    Stipuleroo::ForceStopAutoMouse();        // 同步结束自动鼠标操作（含取消正在进行的挖掘）
-    Stipuleroo::ForceStopAutoElytra();       // 清空鞘翅自动切换的缓存与进行中的交换
-    g_FreeCamEnabled     = false;
-    g_AutoToolEnabled    = false;
-    g_FakeSneakEnabled   = false;
-    g_NightVisionEnabled = false;
-    g_AutoBridgeEnabled  = false;
-    // 鞘翅自动切换：回到 config.json 里配置的默认状态（此前这里是硬编码 false，
-    // 导致 "autoElytraSwitch": true 进世界后仍显示关闭）
-    Stipuleroo::SetAutoElytraEnabled(StipulerooConfig::get().autoElytraSwitch);
+    // 先把"刚改完还没轮到轮询"的 config.json 立刻读进来：否则在菜单/世界里改完
+    // xxxDefault 就立刻进世界时，这一次进世界还会用旧值（2 秒节流的下一次就来不及了）。
+    Stipuleroo::pollConfigHotReload(true);
+    Stipuleroo::resetFeaturesToWorldDefaults();
     // 世界切换后游戏会重建客户端命令注册表 → 让每帧兜底去核实/补注册
     // （不能再用"注册表指针变没变"判断：新注册表可能落在同一地址上）
+    gCmdRegistered = false;
+}
+
+// 模组被禁用/卸载：无条件关闭全部功能（不看配置）
+void disableAllStates() {
+    Stipuleroo::disableAllFeatures();
     gCmdRegistered = false;
 }
 
@@ -420,6 +314,8 @@ void resetAllStates() {
 // 每 ~2 秒检查一次配置文件的时间戳/大小；变化则重新解析并应用。
 // 快捷键 / 鼠标间隔都是"每次使用时现读配置"，所以重载后立刻生效；
 // debugLog 也是重载后立即生效。
+// 注意：`xxxDefault`（进世界默认开关）影响的是**下一次**进入世界，不会当场改当前状态
+//（局内要改状态请用命令/快捷键）。
 // **无任何界面/聊天栏提示**：只写诊断日志（SROO_DEBUG，需 config debugLog=true）。
 //
 // ⚠ 驱动源：**不能**用 EventBus 的 ClientLevelTickEvent —— 26.40 客户端上
@@ -435,13 +331,13 @@ std::filesystem::path           gCfgPath; // enable() 时记下，供每帧轮�
 } // namespace (anon3)
 
 // 配置热重载轮询入口：由每帧的 InputHandler::tick 钩子调用（内部按 2 秒节流）
-void pollConfigHotReload() {
+void pollConfigHotReload(bool force) {
     if (gCfgPath.empty()) return;
 
     using Clock = std::chrono::steady_clock;
     static Clock::time_point last{};
     auto const               now = Clock::now();
-    if (last.time_since_epoch().count() != 0 && now - last < std::chrono::milliseconds(2000)) return;
+    if (!force && last.time_since_epoch().count() != 0 && now - last < std::chrono::milliseconds(2000)) return;
     last = now;
 
     std::error_code ec;
@@ -538,137 +434,51 @@ bool Entry::enable() {
     Stipuleroo::g_debugLog = StipulerooConfig::get().debugLog;
     SROO_DEBUG("Stipuleroo: 诊断日志已启用 (config debugLog=true)");
 
-    // 0.05 鞘翅自动切换的启动默认状态（局内用 /ae 切换；热重载不改这个运行期开关）
-    Stipuleroo::SetAutoElytraEnabled(StipulerooConfig::get().autoElytraSwitch);
-    Stipuleroo::autoElytraHook(true); // 输入触发钩子（读 PlayerAuthInputPacket 的跳跃标志）
+    // 0.05 功能的初始开关状态：直接按"进世界默认状态"来一遍
+    //      （有 xxxDefault 的取配置，/fc /ab /am 恒关）。世界加载时还会再复位一次。
+    Stipuleroo::resetFeaturesToWorldDefaults();
+    Stipuleroo::autoElytraHook(true);  // 输入触发钩子（读 PlayerAuthInputPacket 的跳跃标志）
+    Stipuleroo::autoRestockHook(true); // "使用事件"钩子（补货只认使用/消耗）
+    Stipuleroo::fastMineHook(true);    // "移除挖掘冷却"钩子（GameMode 的 start/continueDestroyBlock）
 
-    // 0.1 注册快捷键（仅已配置的才注册）
+    // 0.1 快捷键**不注册进游戏按键表**：原版「设置→键盘」里看不到本模组的键位，改键位只在 config.json 里改。
+    //     理由：那种注册只影响原版按键表（可在设置界面重映射），但重映射的结果我们并不读 ——
+    //     热键判定走下面的 KeyInputEvent 监听器、每次按键现读配置，注册进去只会多一份「改了也没用」的假键位。
+    //     （LL 的 KeyInputEvent 钩在 HIDController 的 onKeyDown/onKeyUp 上，任何键都会发，与注册无关。）
+    for (int i = 0; i < kFeatureCount; ++i) {
+        auto const feature = static_cast<Feature>(i);
+        int const  code    = Stipuleroo::featureKeyCode(feature);
+        if (code > 0) {
+            SROO_DEBUG("Hotkey: {} = {} (keyCode {})", featureName(feature), featureKeyName(feature), code);
+        }
+    }
     {
-        auto& keyReg = ll::input::KeyRegistry::getInstance();
-        auto  fcCode = StipulerooConfig::get().getFreecamKeyCode();
-        auto  atCode = StipulerooConfig::get().getAutoToolKeyCode();
-        auto  fsCode = StipulerooConfig::get().getFakeSneakKeyCode();
-        auto  nvCode = StipulerooConfig::get().getNightVisionKeyCode();
-        auto  abCode = StipulerooConfig::get().getAutoBridgeKeyCode();
-        auto  amLc   = StipulerooConfig::get().getAutoMouseLeftClickKeyCode();
-        auto  amRc   = StipulerooConfig::get().getAutoMouseRightClickKeyCode();
-        auto  amHl   = StipulerooConfig::get().getAutoMouseHoldLeftKeyCode();
-        if (fcCode > 0) keyReg.getOrCreateKey("Stipuleroo Freecam",     {fcCode});
-        if (atCode > 0) keyReg.getOrCreateKey("Stipuleroo AutoTool",    {atCode});
-        if (fsCode > 0) keyReg.getOrCreateKey("Stipuleroo FakeSneak",   {fsCode});
-        if (nvCode > 0) keyReg.getOrCreateKey("Stipuleroo NightVision", {nvCode});
-        if (abCode > 0) keyReg.getOrCreateKey("Stipuleroo AutoBridge",  {abCode});
-        if (amLc > 0) keyReg.getOrCreateKey("Stipuleroo AutoMouseLeftClick",  {amLc});
-        if (amRc > 0) keyReg.getOrCreateKey("Stipuleroo AutoMouseRightClick", {amRc});
-        if (amHl > 0) keyReg.getOrCreateKey("Stipuleroo AutoMouseHoldLeft",   {amHl});
+        auto& cfg    = StipulerooConfig::get();
+        auto  logOne = [](char const* name, std::string const& key) {
+            int const code = keyNameToCode(key);
+            if (code > 0) SROO_DEBUG("Hotkey: {} = {} (keyCode {})", name, key, code);
+        };
+        logOne("AutoMouseLeftClick", cfg.autoMouseLeftClickKey);
+        logOne("AutoMouseRightClick", cfg.autoMouseRightClickKey);
+        logOne("AutoMouseHoldLeft", cfg.autoMouseHoldLeftKey);
     }
 
-    // 0.2 灵魂出窍快捷键 — 和 /fc 命令平等，直接开关（有 UI 时不触发）
-    mFreecamKeyListener = ll::event::EventBus::getInstance()
-        .emplaceListener<ll::event::input::KeyInputEvent>(
-            [](ll::event::input::KeyInputEvent& ev) {
-                if (!ev.isDown()) return;
-                if (ev.keyCode() != StipulerooConfig::get().getFreecamKeyCode()) return;
-                auto ci = ll::service::getClientInstance();
-                if (!ci) return;
-                if (ci->getScreenName() != "hud_screen") return;
-                auto* lp = ci->getLocalPlayer();
-                if (!lp) return;
-                if (!g_FreeCamEnabled) {
-                    Stipuleroo::EnableFreeCamera(lp);
-                } else {
-                    Stipuleroo::DisableFreeCamera(lp);
-                }
-            }
-        );
-
-    // 0.3 自动工具快捷键 — 和 /at 命令平等，直接开关（有 UI 时不触发）
-    mAutoToolKeyListener = ll::event::EventBus::getInstance()
-        .emplaceListener<ll::event::input::KeyInputEvent>(
-            [](ll::event::input::KeyInputEvent& ev) {
-                if (!ev.isDown()) return;
-                if (ev.keyCode() != StipulerooConfig::get().getAutoToolKeyCode()) return;
-                auto ci = ll::service::getClientInstance();
-                if (!ci) return;
-                if (ci->getScreenName() != "hud_screen") return;
-                auto* lp = ci->getLocalPlayer();
-                if (!lp) return;
-                g_AutoToolEnabled = !g_AutoToolEnabled;
-            }
-        );
-
-    // 0.4 伪潜行快捷键 — 和 /fs 命令平等，直接开关（有 UI 时不触发）
-    mFakeSneakKeyListener = ll::event::EventBus::getInstance()
-        .emplaceListener<ll::event::input::KeyInputEvent>(
-            [](ll::event::input::KeyInputEvent& ev) {
-                if (!ev.isDown()) return;
-                if (ev.keyCode() != StipulerooConfig::get().getFakeSneakKeyCode()) return;
-                auto ci = ll::service::getClientInstance();
-                if (!ci) return;
-                if (ci->getScreenName() != "hud_screen") return;
-                auto* lp = ci->getLocalPlayer();
-                if (!lp) return;
-                g_FakeSneakEnabled = !g_FakeSneakEnabled;
-            }
-        );
-
-    // 0.5 夜视去雾快捷键 — 和 /rv 命令平等，直接开关（有 UI 时不触发）
-    mNightVisionKeyListener = ll::event::EventBus::getInstance()
-        .emplaceListener<ll::event::input::KeyInputEvent>(
-            [](ll::event::input::KeyInputEvent& ev) {
-                if (!ev.isDown()) return;
-                if (ev.keyCode() != StipulerooConfig::get().getNightVisionKeyCode()) return;
-                auto ci = ll::service::getClientInstance();
-                if (!ci) return;
-                if (ci->getScreenName() != "hud_screen") return;
-                auto* lp = ci->getLocalPlayer();
-                if (!lp) return;
-                g_NightVisionEnabled = !g_NightVisionEnabled;
-            }
-        );
-
-    // 0.6 自动搭路快捷键 — 和 /ab 命令平等，直接开关（有 UI 时不触发）
-    mAutoBridgeKeyListener = ll::event::EventBus::getInstance()
-        .emplaceListener<ll::event::input::KeyInputEvent>(
-            [](ll::event::input::KeyInputEvent& ev) {
-                if (!ev.isDown()) return;
-                if (ev.keyCode() != StipulerooConfig::get().getAutoBridgeKeyCode()) return;
-                auto ci = ll::service::getClientInstance();
-                if (!ci) return;
-                if (ci->getScreenName() != "hud_screen") return;
-                auto* lp = ci->getLocalPlayer();
-                if (!lp) return;
-                g_AutoBridgeEnabled = !g_AutoBridgeEnabled;
-            }
-        );
-
-    // 0.7 自动鼠标操作快捷键 — 4 个独立快捷键，和 /am 菜单平等（有 UI 时不触发）
-    mAutoMouseKeyListener = ll::event::EventBus::getInstance()
-        .emplaceListener<ll::event::input::KeyInputEvent>(
-            [](ll::event::input::KeyInputEvent& ev) {
-                if (!ev.isDown()) return;
-                auto& cfg  = StipulerooConfig::get();
-                int   code = ev.keyCode();
-
-                AutoMouseMode mode = AutoMouseMode::Off;
-                if (code == cfg.getAutoMouseLeftClickKeyCode()) {
-                    mode = AutoMouseMode::LeftClick;
-                } else if (code == cfg.getAutoMouseRightClickKeyCode()) {
-                    mode = AutoMouseMode::RightClick;
-                } else if (code == cfg.getAutoMouseHoldLeftKeyCode()) {
-                    mode = AutoMouseMode::HoldLeft;
-                } else {
-                    return;
-                }
-
-                auto ci = ll::service::getClientInstance();
-                if (!ci) return;
-                if (ci->getScreenName() != "hud_screen") return;
-                if (!ci->getLocalPlayer()) return;
-                Stipuleroo::ToggleAutoMouseMode(mode);
-                Stipuleroo::NotifyAutoMouseMode(); // 快捷键切换也给一行聊天反馈（与命令一致）
-            }
-        );
+    // 0.2 快捷键 — **一个监听器**分发全部功能：
+    //     先问功能表（/fc /at /fs /rv /ab /ae /ar），再问 /am 的三个模式键。
+    //     键位每次按键现读配置；/am 切模式后会在聊天栏给一行反馈（与 /am 命令一致）。
+    //     统一要求：只在没有界面（hud_screen）且已有本地玩家时响应。
+    mHotkeyListener = ll::event::EventBus::getInstance().emplaceListener<ll::event::input::KeyInputEvent>(
+        [](ll::event::input::KeyInputEvent& ev) {
+            if (!ev.isDown()) return;
+            auto ci = ll::service::getClientInstance();
+            if (!ci) return;
+            if (ci->getScreenName() != "hud_screen") return;
+            if (!ci->getLocalPlayer()) return;
+            int const code = ev.keyCode();
+            if (Stipuleroo::handleFeatureHotkey(code)) return;
+            Stipuleroo::handleAutoMouseHotkey(code);
+        }
+    );
 
     // 1. 安装 Hook
     Stipuleroo::freecameraHook(true);
@@ -742,42 +552,35 @@ bool Entry::enable() {
     return true;
 }
 
-bool Entry::disable() {
-    resetAllStates(); // 关闭全部功能（同步还原灵魂出窍相机 + 结束自动鼠标操作）
+// 卸载 Hook / 监听器（disable 与 unload 共用）
+static void releaseHooksAndListeners() {
+    disableAllStates(); // 无条件关闭全部功能（同步还原灵魂出窍相机、结束自动鼠标操作）
     gEntryHooks.reset();
     Stipuleroo::autoToolHook(false);
     Stipuleroo::fakeSneakHook(false);
     Stipuleroo::nightVisionHook(false);
     Stipuleroo::autoBridgeHook(false);
     Stipuleroo::autoMouseHook(false);
-    Stipuleroo::ForceStopAutoElytra();
     Stipuleroo::autoElytraHook(false);
+    Stipuleroo::autoRestockHook(false);
+    Stipuleroo::fastMineHook(false);
+    Stipuleroo::freecameraHook(false);
+}
+
+bool Entry::disable() {
+    releaseHooksAndListeners();
     return true;
 }
 
 bool Entry::unload() {
-    resetAllStates(); // 关闭全部功能（同步还原灵魂出窍相机 + 结束自动鼠标操作）
-    gEntryHooks.reset();
-    Stipuleroo::autoToolHook(false);
-    Stipuleroo::fakeSneakHook(false);
-    Stipuleroo::nightVisionHook(false);
-    Stipuleroo::autoBridgeHook(false);
-    Stipuleroo::autoMouseHook(false);
-    Stipuleroo::ForceStopAutoElytra();
-    Stipuleroo::autoElytraHook(false);
+    releaseHooksAndListeners();
     auto& bus = ll::event::EventBus::getInstance();
     bus.removeListener(mJoinLevelListener);
     bus.removeListener(mClientCmdListener);
     bus.removeListener(mTickListener);
     bus.removeListener(mDieListener);
     bus.removeListener(mExitLevelListener);
-    bus.removeListener(mFreecamKeyListener);
-    bus.removeListener(mAutoToolKeyListener);
-    bus.removeListener(mFakeSneakKeyListener);
-    bus.removeListener(mNightVisionKeyListener);
-    bus.removeListener(mAutoBridgeKeyListener);
-    bus.removeListener(mAutoMouseKeyListener);
-    Stipuleroo::freecameraHook(false);
+    bus.removeListener(mHotkeyListener);
     return true;
 }
 

@@ -2,15 +2,15 @@
 #  Stipuleroo 部署脚本：把 build 产物装进游戏 mods 目录
 #
 #  用法（在项目根目录执行）：
-#      .\deploy.ps1                  # release 构建 → 26.40 客户端
-#      .\deploy.ps1 -Version 1.26.10.04
+#      .\deploy.ps1                  # release 构建 → 26.51 客户端
+#      .\deploy.ps1 -Version 1.26.40.05
 #
 #  注意：游戏运行时 Stipuleroo.dll 被占用，脚本会检测并给出提示；
 #        请先退出游戏再执行。
 # ============================================================
 param(
     [ValidateSet("release", "debug")] [string]$Mode = "release",
-    [string]$Version = "1.26.40.05"
+    [string]$Version = "1.26.51.01"
 )
 
 $ErrorActionPreference = "Stop"

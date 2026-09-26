@@ -25,12 +25,8 @@ private:
     ll::event::ListenerPtr mTickListener;      // ClientLevelTickEvent: 心跳诊断 + 注册兜底
     ll::event::ListenerPtr mDieListener;
     ll::event::ListenerPtr mExitLevelListener;
-    ll::event::ListenerPtr mFreecamKeyListener;
-    ll::event::ListenerPtr mAutoToolKeyListener;
-    ll::event::ListenerPtr mFakeSneakKeyListener;
-    ll::event::ListenerPtr mNightVisionKeyListener;
-    ll::event::ListenerPtr mAutoBridgeKeyListener;
-    ll::event::ListenerPtr mAutoMouseKeyListener; // 自动鼠标操作：4 个快捷键（/am）
+    // 快捷键：**一个监听器**分发全部功能（功能表见 Features.h，/am 的三个模式键在 AutoMouse.cpp）
+    ll::event::ListenerPtr mHotkeyListener;
 };
 
 } // namespace Stipuleroo

@@ -8,7 +8,7 @@ option("target_type")
     set_values("server", "client")
 option_end()
 
-add_requires("levilamina 26.40.*", {configs = {target_type = get_config("target_type")}})
+add_requires("levilamina 26.51.*", {configs = {target_type = get_config("target_type")}})
 
 add_requires("levibuildscript")
 
@@ -17,9 +17,9 @@ if not has_config("vs_runtime") then
 end
 
 -- ============================================================
--- 26.40 起：必须用 clang-cl 编译本模组（关键！）
---   26.40 客户端与 LeviLamina 均由 clang/LLVM 构建（游戏 exe 内含
---   "const char *entt::internal::pretty_function() [Type = X]" 形式的类型名串）。
+-- 26.20 起：必须用 clang-cl 编译本模组（关键！）
+--   26.20+ 客户端（26.32 / 26.40 / 26.51 …）与 LeviLamina 均由 clang/LLVM 构建
+--   （游戏 exe 内含 "const char *entt::internal::pretty_function() [Type = X]" 形式的类型名串）。
 --   entt 的组件类型 ID = FNV-1a32(去修饰后的类型名)，而类型名来自编译器内置宏：
 --     clang : __PRETTY_FUNCTION__ -> "MinecraftCamera::CameraComponent"
 --     MSVC  : __FUNCSIG__         -> "struct MinecraftCamera::CameraComponent"（多 "struct "）

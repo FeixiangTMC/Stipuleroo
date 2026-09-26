@@ -195,7 +195,7 @@ void autoToolHook(bool enable) {
     if (enable) {
         if (!impl) {
             impl = std::make_unique<AutoToolImpl>();
-            SROO_DEBUG("AutoTool: hook installed (26.40)");
+            SROO_DEBUG("AutoTool: hook installed (26.51)");
         }
     } else {
         impl.reset();

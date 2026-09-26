@@ -25,7 +25,7 @@ jobs:
           restore-keys: |
             xmake-
 
-      # 26.40 的 LeviLamina 依赖需要 clang >= 21：runner 自带的 clang 20 编译 LL 源码会失败
+      # 26.40+ 的 LeviLamina 依赖需要 clang >= 21：runner 自带的 clang 20 编译 LL 源码会失败
       #（src/ll/api/base/Alias.h → std::destroy_at<...> → error: invalid application of 'sizeof'
       #  to an incomplete type 'CommandRegistry'）。这里用官方 LLVM 23.1.1（与本地验证过的工具链一致）。
       - name: Cache LLVM 23
@@ -90,15 +90,15 @@ jobs:
           path: artifact
 
       # zip 内的资源名必须与 tooth.json 里声明的 URL 完全一致：
-      #   Stipuleroo-Windows-v<version>-26.40.zip（tag 形如 v0.0.5）
+      #   Stipuleroo-Windows-v<version>-26.51.zip（tag 形如 v0.0.6）
       # 发布说明由发布者在 GitHub Release 页面自己填写（仓库不再维护 CHANGELOG）
       - name: Package release zip
         run: |
           cp LICENSE README.md artifact/
           cd artifact
-          zip -r "../Stipuleroo-Windows-${{ github.event.release.tag_name }}-26.40.zip" *
+          zip -r "../Stipuleroo-Windows-${{ github.event.release.tag_name }}-26.51.zip" *
 
       - uses: softprops/action-gh-release@v3
         with:
           files: |
-            Stipuleroo-Windows-${{ github.event.release.tag_name }}-26.40.zip
+            Stipuleroo-Windows-${{ github.event.release.tag_name }}-26.51.zip

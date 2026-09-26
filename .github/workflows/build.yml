@@ -25,7 +25,7 @@ jobs:
           restore-keys: |
             xmake-
 
-      # 26.40 的 LeviLamina 依赖需要 clang >= 21：runner 自带的 clang 20 编译 LL 源码会失败
+      # 26.40+ 的 LeviLamina 依赖需要 clang >= 21：runner 自带的 clang 20 编译 LL 源码会失败
       #（src/ll/api/base/Alias.h → std::destroy_at<...> → error: invalid application of 'sizeof'
       #  to an incomplete type 'CommandRegistry'）。这里用官方 LLVM 23.1.1（与本地验证过的工具链一致）。
       - name: Cache LLVM 23

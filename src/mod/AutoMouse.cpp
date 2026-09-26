@@ -66,6 +66,7 @@
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/gamemode/GameMode.h"
 #include "mc/world/gamemode/InteractionResult.h"
+#include "mc/world/item/HandSlot.h"
 #include "mc/world/item/ItemStack.h"
 #include "mc/world/level/BlockSource.h"
 #include "mc/world/level/Level.h"
@@ -117,6 +118,18 @@ bool isReadablePointer(void const* ptr, size_t extraOffset = 0) {
     auto level = ll::service::getLevel();
     return level.has_value() ? std::addressof(*level) : nullptr;
 }
+
+} // namespace
+
+namespace Stipuleroo {
+
+// 本进程此刻是否在当主机（单人 / 局域网主机 / 本地开服）；连远程服务器时为 false。
+// 供其它模块（目前是 FastMine）判断"权威的 GameMode 实例在不在本进程里"。
+bool isHostingLocalServer() { return localServerLevel() != nullptr; }
+
+} // namespace Stipuleroo
+
+namespace {
 
 Clock::time_point      g_lastClick{};     // 上次“点击类”动作的时间
 BlockPos               g_destroyPos{};    // 正在挖掘的方块
@@ -203,7 +216,7 @@ void doLeftClick(Player& player) {
     auto& hr = currentHit(player);
 
     // 原版点左键一定先挥手：先触发手部动画（发包由游戏处理），有目标再补攻击
-    player.swing(ActorSwingSource::Attack);
+    player.swing(ActorSwingSource::Attack, HandSlot::Mainhand);
 
     if (hr.mType == HitResultType::Entity) {
         if (auto* target = hr.getEntity(); target && target != &player) {
@@ -229,7 +242,7 @@ void doRightClick(Player& player) {
         //       它对右键放置的接管点是 startBuildBlock/buildBlock/stopBuildBlock/useItem，
         //       并且其自建 ItemUseInventoryTransaction 也是直接 buildBlock 同级的事务包。
         if (item.getBlockForRendering()) {
-            gm.buildBlock(hr.mBlock, hr.mFacing, false);
+            gm.buildBlock(hr.mBlock, hr.mFacing, HandSlot::Mainhand, false);
             return;
         }
 
@@ -239,11 +252,11 @@ void doRightClick(Player& player) {
         Block const& block    = player.getDimensionBlockSource().getBlock(hr.mBlock);
         BlockPos     buildPos = neighborOf(hr.mBlock, hr.mFacing);
         player.startItemUseOn(hr.mFacing, hr.mBlock, buildPos, item);
-        auto const res = gm.useItemOn(item, hr.mBlock, hr.mFacing, hr.mPos, &block, true);
+        auto const res = gm.useItemOn(item, hr.mBlock, hr.mFacing, hr.mPos, HandSlot::Mainhand, &block, true);
         player.stopItemUseOn(hr.mBlock, item);
         if (!res.mSuccess) {
-            if (!gm.baseUseItem(item)) {
-                gm.useItem(item);
+            if (!gm.baseUseItem(item, HandSlot::Mainhand)) {
+                gm.useItem(item, HandSlot::Mainhand);
             }
         }
         return;
@@ -253,8 +266,8 @@ void doRightClick(Player& player) {
     // 依据参考模组 iAutomaticFishing-1.5.0（26.x 客户端实测）：钓竿、投掷物这类
     // “纯 use”物品要调 GameMode::baseUseItem(const ItemStack&) 才真正生效
     // （useItem 对部分物品会被拦下）。失败再退回 useItem 兜底。
-    if (!gm.baseUseItem(item)) {
-        gm.useItem(item);
+    if (!gm.baseUseItem(item, HandSlot::Mainhand)) {
+        gm.useItem(item, HandSlot::Mainhand);
     }
 }
 
@@ -330,7 +343,7 @@ void doHoldLeft(Player& player) {
 
     if (hr.mType != HitResultType::Tile) {
         stopDestroying(player);
-        player.swing(ActorSwingSource::Attack); // 对着空气：空挥
+        player.swing(ActorSwingSource::Attack, HandSlot::Mainhand); // 对着空气：空挥
         return;
     }
 
@@ -354,7 +367,7 @@ void doHoldLeft(Player& player) {
         action->addContinueDestroyBlock(g_destroyPos, static_cast<int>(g_destroyFace));
     }
     if ((++g_mineSwingTick % 5) == 0) {
-        player.swing(ActorSwingSource::Mine);
+        player.swing(ActorSwingSource::Mine, HandSlot::Mainhand);
         // 把"裂纹阶段"动作也发给服务端（原版客户端挖掘时会周期性发 CrackBlock），
         // 服务端再广播回来驱动方块裂纹贴图 —— 实测只调 GameMode 时裂纹不会推进
         if (auto* action = destroyActionComp(player)) {
@@ -667,6 +680,7 @@ LL_TYPE_INSTANCE_HOOK(
             onClientTick();
             Stipuleroo::pollConfigHotReload();
             Stipuleroo::tickAutoElytra();
+            Stipuleroo::tickAutoRestock();
         }
     }
 
@@ -766,6 +780,30 @@ void SetAutoMouseMode(AutoMouseMode mode) {
 
 void ToggleAutoMouseMode(AutoMouseMode mode) {
     SetAutoMouseMode(g_AutoMouseMode == mode ? AutoMouseMode::Off : mode);
+}
+
+// 快捷键分发（/am 的三个模式键）：键码可能与其它绑定的键重复，按"左键/右键/长按"顺序取第一个命中的。
+// 每次按键现读配置 → 热重载后立刻按新键名判定。
+// （热键不注册进游戏按键表：LL 的 KeyInputEvent 钩在 HIDController 的 onKeyDown/onKeyUp 上，
+//   任何键都会发事件，与 KeyRegistry 无关 —— 注册进去只会在原版"设置→键盘"里多一份没用的假键位。）
+bool handleAutoMouseHotkey(int keyCode) {
+    if (keyCode <= 0) return false;
+    auto& cfg = StipulerooConfig::get();
+
+    AutoMouseMode mode = AutoMouseMode::Off;
+    if (keyCode == keyNameToCode(cfg.autoMouseLeftClickKey)) {
+        mode = AutoMouseMode::LeftClick;
+    } else if (keyCode == keyNameToCode(cfg.autoMouseRightClickKey)) {
+        mode = AutoMouseMode::RightClick;
+    } else if (keyCode == keyNameToCode(cfg.autoMouseHoldLeftKey)) {
+        mode = AutoMouseMode::HoldLeft;
+    } else {
+        return false;
+    }
+
+    ToggleAutoMouseMode(mode);
+    NotifyAutoMouseMode(); // 唯一的反馈：客户端聊天栏"自动鼠标操作: xxx"（与命令一致）
+    return true;
 }
 
 void ForceStopAutoMouse() {
@@ -976,14 +1014,14 @@ void autoMouseHook(bool enable) {
             g_tickListener = bus.emplaceListener<ll::event::world::ClientLevelTickEvent>(
                 [](ll::event::world::ClientLevelTickEvent&) { onClientTick(); }
             );
-            SROO_DEBUG("AutoMouse: tick listener installed (26.40)");
+            SROO_DEBUG("AutoMouse: tick listener installed (26.51)");
         }
         if (!g_autoMouseHooks) {
             g_autoMouseHooks = std::make_unique<AutoMouseHooks>(); // 输入层模拟（挖掘裂纹）
             // 输入层符号（Mouse::_instance / MouseDevice::feed）在这里先解析一次，
             // 解析结果会写进日志；拿不到就走 GameMode 兜底路径。
             resolveMouseInputSymbols();
-            SROO_DEBUG("AutoMouse: InputHandler::tick hook installed (26.40)");
+            SROO_DEBUG("AutoMouse: InputHandler::tick hook installed (26.51)");
         }
     } else {
         ForceStopAutoMouse();

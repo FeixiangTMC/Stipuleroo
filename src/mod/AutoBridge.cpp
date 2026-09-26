@@ -12,6 +12,7 @@
 #include "mc/network/MinecraftPacketIds.h"
 #include "mc/network/Packet.h"
 #include "mc/network/packet/PlayerAuthInputPacket.h"
+#include "mc/world/item/HandSlot.h"
 #include "mc/world/item/ItemStack.h"
 #include "mc/world/level/block/Block.h"
 #include "mc/world/level/BlockSource.h"
@@ -56,8 +57,9 @@ LL_TYPE_INSTANCE_HOOK(
     auto& bs = lp->getDimensionBlockSourceConst();
 
     // 26.32+: BlockSource::isEmptyBlock 已移除 → getBlock().isAir()
-    if (bs.getBlock(self).isAir())  lp->mGameMode->buildBlock(self,  1, false);
-    if (bs.getBlock(front).isAir()) lp->mGameMode->buildBlock(front, 1, false);
+    // 26.51+: buildBlock 增加 HandSlot 参数（主手 = HandSlot::Mainhand）
+    if (bs.getBlock(self).isAir())  lp->mGameMode->buildBlock(self,  1, HandSlot::Mainhand, false);
+    if (bs.getBlock(front).isAir()) lp->mGameMode->buildBlock(front, 1, HandSlot::Mainhand, false);
 
     origin(packet);
 }
@@ -74,7 +76,7 @@ void autoBridgeHook(bool enable) {
     if (enable) {
         if (!impl) {
             impl = std::make_unique<AutoBridgeImpl>();
-            SROO_DEBUG("AutoBridge: hook installed (26.40)");
+            SROO_DEBUG("AutoBridge: hook installed (26.51)");
         }
     } else {
         impl.reset();

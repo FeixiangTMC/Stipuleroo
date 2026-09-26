@@ -583,18 +583,18 @@ LL_STATIC_HOOK(
     ll::memory::HookPriority::High,
     &DefaultMoveSystems::doDefaultMoveSystems,
     void,
-    StrictEntityContext const&                       ctx,
-    Optional<OnGroundFlagComponent const>            onGround,
-    Optional<CanStandOnSnowFlagComponent const>      canStandOnSnow,
-    Optional<HasLightweightFamilyFlagComponent const> hasLightweight,
-    Optional<MoveInputComponent const>               moveInput,
-    AABBShapeComponent const&                        aabb,
-    ActorRotationComponent const&                    rot,
-    ActorDataFlagComponent const&                    dataFlag,
-    FallDistanceComponent&                           fallDist,
-    MobTravelComponent&                              travel,
-    StateVectorComponent&                            state,
-    IConstBlockSource const&                         region
+    StrictEntityContext const&                                    ctx,
+    Optional<OnGroundFlagComponent const>                         onGround,
+    Optional<CanStandOnPowderSnowComponent const>                 canStandOnPowderSnow,
+    Optional<CanStandOnPowderSnowFromEquipmentComponent const>     canStandOnPowderSnowEquip,
+    Optional<MoveInputComponent const>                            moveInput,
+    AABBShapeComponent const&                                     aabb,
+    ActorRotationComponent const&                                 rot,
+    ActorDataFlagComponent const&                                 dataFlag,
+    FallDistanceComponent&                                        fallDist,
+    MobTravelComponent&                                           travel,
+    StateVectorComponent&                                         state,
+    IConstBlockSource const&                                      region
 ) {
     if (isFrozenPlayer(ctx)) {
         clearMobTravel(travel);
@@ -604,8 +604,8 @@ LL_STATIC_HOOK(
     origin(
         ctx,
         onGround,
-        canStandOnSnow,
-        hasLightweight,
+        canStandOnPowderSnow,
+        canStandOnPowderSnowEquip,
         moveInput,
         aabb,
         rot,
@@ -749,6 +749,18 @@ LL_TYPE_INSTANCE_HOOK(
 // ============================================================
 //  Hook 3: 发包拦截（灵魂出窍期间不把移动/交互发给服务端）
 // ============================================================
+// 26.51: PlayerAuthInputPacketPayload::mInputData 由 std::bitset<66> 换成 Bedrock::EnumSet<InputData,66>，
+//        后者只有 insert/contains，没有 reset()。值初始化即为全 0。
+// （必须写成函数模板：非模板里的 if constexpr 丢弃分支同样会被编译。）
+template <class InputDataSet>
+void clearInputData(InputDataSet& bits) {
+    if constexpr (requires { bits.reset(); }) {
+        bits.reset();          // 26.40: std::bitset
+    } else {
+        bits = InputDataSet{}; // 26.51: Bedrock::EnumSet
+    }
+}
+
 bool filterPacket(Packet& packet) {
     auto id = packet.getId();
     if (id == MinecraftPacketIds::PlayerAction || id == MinecraftPacketIds::InventoryTransaction) {
@@ -760,7 +772,7 @@ bool filterPacket(Packet& packet) {
         auth.mMove.get()             = {0.0f, 0.0f};
         auth.mRawMoveVector.get()    = {0.0f, 0.0f};
         auth.mPosDelta.get()         = {0.0f, 0.0f, 0.0f};
-        auth.mInputData.get().reset();
+        clearInputData(auth.mInputData.get());
         auth.mPlayerBlockActions.get().mActions.get().clear();
         if (g_anchorValid) {
             auth.mPos.get() = g_anchorPos;
@@ -799,6 +811,8 @@ LL_TYPE_INSTANCE_HOOK(
 
 // ============================================================
 //  Hook 4: GameMode 交互拦截（灵魂出窍时不破坏/不使用方块）
+//  顺带：给自动补货（/ar）打"刚刚发生过使用"的时间戳 —— 补货只认这些使用事件
+//  （这样"打开背包拖走/丢出物品"不会被误判成"用掉了"）。
 // ============================================================
 LL_TYPE_INSTANCE_HOOK(
     GMStartDestroyHook,
@@ -810,6 +824,7 @@ LL_TYPE_INSTANCE_HOOK(
     uchar           face,
     bool&           destroyed
 ) {
+    Stipuleroo::NotifyItemUsed(/*offhand=*/false);
     if (g_FreeCamEnabled) return false;
     return origin(pos, face, destroyed);
 }
@@ -823,6 +838,7 @@ LL_TYPE_INSTANCE_HOOK(
     BlockPos const& pos,
     uchar           face
 ) {
+    Stipuleroo::NotifyItemUsed(/*offhand=*/false);
     if (g_FreeCamEnabled) return false;
     return origin(pos, face);
 }
@@ -838,6 +854,7 @@ LL_TYPE_INSTANCE_HOOK(
     Vec3 const&     playerPos,
     bool&           destroyed
 ) {
+    Stipuleroo::NotifyItemUsed(/*offhand=*/false);
     if (g_FreeCamEnabled) return false;
     return origin(pos, face, playerPos, destroyed);
 }
@@ -848,10 +865,12 @@ LL_TYPE_INSTANCE_HOOK(
     GameMode,
     &GameMode::$useItem,
     bool,
-    ItemStack& item
+    ItemStack& item,
+    HandSlot   handSlot
 ) {
+    Stipuleroo::NotifyItemUsed(handSlot == HandSlot::Offhand);
     if (g_FreeCamEnabled) return false;
-    return origin(item);
+    return origin(item, handSlot);
 }
 
 LL_TYPE_INSTANCE_HOOK(
@@ -864,11 +883,13 @@ LL_TYPE_INSTANCE_HOOK(
     BlockPos const& pos,
     uchar           face,
     Vec3 const&     hit,
+    HandSlot        handSlot,
     Block const*    block,
     bool            firstEvent
 ) {
+    Stipuleroo::NotifyItemUsed(handSlot == HandSlot::Offhand);
     if (g_FreeCamEnabled) return {false, false};
-    return origin(item, pos, face, hit, block, firstEvent);
+    return origin(item, pos, face, hit, handSlot, block, firstEvent);
 }
 
 LL_TYPE_INSTANCE_HOOK(
@@ -878,10 +899,12 @@ LL_TYPE_INSTANCE_HOOK(
     &GameMode::$interact,
     bool,
     Actor&      entity,
-    Vec3 const& loc
+    Vec3 const& loc,
+    HandSlot    handSlot
 ) {
+    Stipuleroo::NotifyItemUsed(handSlot == HandSlot::Offhand);
     if (g_FreeCamEnabled) return false;
-    return origin(entity, loc);
+    return origin(entity, loc, handSlot);
 }
 
 LL_TYPE_INSTANCE_HOOK(
@@ -893,6 +916,7 @@ LL_TYPE_INSTANCE_HOOK(
     Actor&      entity,
     Vec3 const& hitPosition
 ) {
+    Stipuleroo::NotifyItemUsed(/*offhand=*/false);
     if (g_FreeCamEnabled) return false;
     return origin(entity, hitPosition);
 }
