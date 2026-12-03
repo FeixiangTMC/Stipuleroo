@@ -10,7 +10,8 @@
     "tags": [
       "platform:levilamina",
       "type:mod",
-      "type:client"
+      "type:client",
+      "utility"
     ]
   },
   "variants": [
